@@ -6,6 +6,8 @@ Continuous audio monitoring with VAD (Voice Activity Detection) and Whisper tran
 
 - **Real-time transcription** using faster-whisper
 - **Voice Activity Detection** using Silero VAD (<1ms latency)
+- **5-second pre-roll buffer** captures speech onset before VAD triggers
+- **Artifact filtering** removes Whisper hallucinations (YouTube outros, subtitles, etc.)
 - **SQLite storage** with full-text search (FTS5)
 - **Hourly log rotation** with dated directories
 - **iPhone support** via Continuity Camera (liquidstem)
@@ -72,6 +74,9 @@ python audio_monitor.py --db transcripts.db --search
 | `--min-free-gb` | - | 5.0 | Minimum free disk space before cleanup |
 | `--max-log-age` | - | 21 | Delete logs older than N days |
 | `--search` | - | - | Search transcripts in database |
+| `--filter-file` | - | - | Custom artifact filter patterns file |
+| `--no-filter` | - | - | Disable artifact filtering |
+| `--debug` | - | - | Show real-time VAD meter |
 
 ## Model Selection
 
@@ -174,6 +179,51 @@ launchctl load ~/Library/LaunchAgents/com.yourname.audio-monitor.plist
 launchctl unload ~/Library/LaunchAgents/com.yourname.audio-monitor.plist
 ```
 
+## Preventing Sleep for Continuity Camera
+
+When using iPhone as a microphone via Continuity Camera, macOS may disconnect the device if the display sleeps. To prevent this, install a `caffeinate` launch agent that keeps the system awake.
+
+Create `~/Library/LaunchAgents/com.user.caffeinate.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.user.caffeinate</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/caffeinate</string>
+        <string>-d</string>
+        <string>-i</string>
+        <string>-s</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>
+```
+
+Flags:
+- `-d` - Prevents display from sleeping
+- `-i` - Prevents system from idle sleeping
+- `-s` - Prevents system sleep when on AC power
+
+Load/unload:
+```bash
+launchctl load ~/Library/LaunchAgents/com.user.caffeinate.plist
+launchctl unload ~/Library/LaunchAgents/com.user.caffeinate.plist
+```
+
+Verify it's running:
+```bash
+pgrep -l caffeinate
+launchctl list | grep caffeinate
+```
+
 ## Tools
 
 ### record_test.py
@@ -230,16 +280,40 @@ audio-monitor/
 ```
 Microphone → sounddevice (16kHz)
                 ↓
+         Pre-roll buffer (5s circular)
+                ↓
          Silero VAD (512 samples)
                 ↓
-      Speech detected? → buffer
+      Speech detected? → prepend pre-roll + buffer
                 ↓
       Silence > 1s? → gain amplification
                 ↓
          faster-whisper (medium)
                 ↓
+         Artifact filter (regex patterns)
+                ↓
          stdout + SQLite + hourly logs
 ```
+
+## Artifact Filtering
+
+Whisper can hallucinate common phrases from its training data, especially during silence or low-volume audio. The built-in filter removes:
+
+- YouTube/media outros ("Thanks for watching!", "Subscribe!")
+- Subtitle credits ("Translated by...", "Subtitles by...")
+- Filler sounds ("Uh-huh", "Hmm", "Um")
+- Generic phrases ("Thank you", "Okay", "Yes")
+- Music/applause markers
+
+To customize filtering, create `artifact_filter.txt` with one regex pattern per line:
+
+```
+^thanks for watching.*$
+^subscribe.*$
+^your custom pattern$
+```
+
+Use `--no-filter` to disable filtering entirely.
 
 ## License
 

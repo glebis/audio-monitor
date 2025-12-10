@@ -1,0 +1,40 @@
+# Artifact Filter Patterns for Audio Monitor
+# One regex pattern per line (case-insensitive)
+# Lines starting with # are comments
+# Use ^ and $ for exact matches
+
+# === YouTube/Media Outros ===
+^thanks for watching!?\.?$
+^thank you for watching!?\.?$
+^thanks for listening!?\.?$
+^please subscribe!?\.?$
+^subscribe!?\.?$
+^like and subscribe!?\.?$
+^see you (in the )?next (time|one|video|episode)!?\.?$
+^bye[- ]?bye!?\.?$
+
+# === Subtitle Credits ===
+^translated by.*$
+^subtitles by.*$
+^amara\.org.*$
+
+# === Filler Sounds ===
+^uh-huh\.?$
+^mm-?hmm\.?$
+^hmm+\.?$
+^um+\.?$
+^uh+\.?$
+
+# === Empty/Noise ===
+^\.+$
+^\s*$
+^-+$
+
+# === Generic Short Responses (uncomment to filter) ===
+# ^thank you\.?$
+# ^yes\.?$
+# ^no\.?$
+# ^okay\.?$
+
+# === Add your custom patterns below ===
+

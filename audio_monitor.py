@@ -10,6 +10,7 @@ Stores transcripts in SQLite with full-text search + hourly rotated text files.
 import argparse
 import os
 import queue
+import re
 import shutil
 import sqlite3
 import sys
@@ -22,6 +23,129 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 import torch
+
+# Default artifact patterns to filter out (case-insensitive)
+# These are common Whisper hallucinations and media artifacts from training data
+# Updated 2025 based on documented issues and community reports
+DEFAULT_ARTIFACT_PATTERNS = [
+    # === YouTube/Media Outros (training data artifacts) ===
+    r"^thanks for watching!?\.?$",
+    r"^thank you for watching!?\.?$",
+    r"^thanks for listening!?\.?$",
+    r"^thank you for listening!?\.?$",
+    r"^please subscribe!?\.?$",
+    r"^subscribe!?\.?$",
+    r"^like and subscribe!?\.?$",
+    r"^don't forget to (like and )?subscribe!?\.?$",
+    r"^hit the (like|subscribe|bell|notification)( button)?!?\.?$",
+    r"^see you (in the )?next (time|one|video|episode)!?\.?$",
+    r"^see you later!?\.?$",
+    r"^until next time!?\.?$",
+    r"^bye[- ]?bye!?\.?$",
+    r"^bye!?\.?$",
+    r"^goodbye!?\.?$",
+
+    # === Subtitle/Translation Credits (from Whisper training data) ===
+    r"^translated by.*$",
+    r"^subtitles by.*$",
+    r"^captions by.*$",
+    r"^subtitling by.*$",
+    r"^amara\.org.*$",
+    r"^transcribed by.*$",
+    r"ترجمة.*",  # Arabic "translation" prefix (common hallucination)
+    r"❤️.*community.*$",
+
+    # === Filler Sounds (often hallucinated or over-detected) ===
+    r"^uh-huh\.?$",
+    r"^mm-?hmm\.?$",
+    r"^hmm+\.?$",
+    r"^um+\.?$",
+    r"^uh+\.?$",
+    r"^ah+\.?$",
+    r"^oh\.?$",
+    r"^mhm\.?$",
+
+    # === Empty/Noise (VAD false positives) ===
+    r"^\.+$",  # Just periods
+    r"^\s*$",  # Empty/whitespace
+    r"^-+$",  # Just dashes
+    r"^\.\.\.$",  # Ellipsis
+    r"^…$",  # Unicode ellipsis
+
+    # === Generic Politeness (often hallucinated during silence) ===
+    r"^thank you\.?$",
+    r"^thanks\.?$",
+    r"^thank you very much\.?$",
+    r"^you're welcome\.?$",
+    r"^i'm sorry\.?$",
+    r"^sorry\.?$",
+    r"^yes\.?$",
+    r"^no\.?$",
+    r"^yeah\.?$",
+    r"^okay\.?$",
+    r"^ok\.?$",
+
+    # === Music/Audio Markers ===
+    r"^\[music\]$",
+    r"^\[applause\]$",
+    r"^\[laughter\]$",
+    r"^\[silence\]$",
+    r"^\(music\)$",
+    r"^\(applause\)$",
+    r"^♪.*♪$",  # Music notes
+
+    # === Single Words (likely noise) ===
+    r"^the\.?$",
+    r"^a\.?$",
+    r"^and\.?$",
+    r"^it\.?$",
+    r"^is\.?$",
+    r"^just\.?$",
+    r"^so\.?$",
+    r"^from\.?$",
+    r"^which\.?$",
+
+    # === Repetitive Patterns (hallucination indicator) ===
+    r"^(.)\1{4,}$",  # Same character 5+ times
+    r"^(\w+\s*)\1{2,}$",  # Same word repeated 3+ times
+]
+
+
+def load_artifact_filter(filter_path: str | None = None) -> list[re.Pattern]:
+    """Load artifact filter patterns from file or use defaults.
+
+    Filter file format (one pattern per line):
+    - Lines starting with # are comments
+    - Empty lines are ignored
+    - Each line is a regex pattern (case-insensitive)
+    - Use ^ and $ for exact matches
+    """
+    patterns = []
+
+    if filter_path and Path(filter_path).exists():
+        with open(filter_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith('#'):
+                    try:
+                        patterns.append(re.compile(line, re.IGNORECASE))
+                    except re.error as e:
+                        print(f"Warning: Invalid filter pattern '{line}': {e}", file=sys.stderr)
+    else:
+        # Use defaults
+        for pattern in DEFAULT_ARTIFACT_PATTERNS:
+            patterns.append(re.compile(pattern, re.IGNORECASE))
+
+    return patterns
+
+
+def is_artifact(text: str, patterns: list[re.Pattern]) -> bool:
+    """Check if text matches any artifact pattern."""
+    text = text.strip()
+    for pattern in patterns:
+        if pattern.search(text):
+            return True
+    return False
 
 # Lazy imports for faster startup
 _whisper_model = None
@@ -325,8 +449,12 @@ class AudioMonitor:
         min_free_gb: float = 5.0,
         max_log_age_days: int = 21,
         audio_gain: float = 1.0,
+        filter_file: str | None = None,
+        no_filter: bool = False,
+        debug: bool = False,
     ):
         self.device = device
+        self.debug = debug
         self.device_name = self._get_device_name(device)
         self.sample_rate = sample_rate
         self.chunk_samples = int(chunk_duration * sample_rate)
@@ -336,6 +464,13 @@ class AudioMonitor:
         self.silence_duration = silence_duration
         self.whisper_model_size = whisper_model
         self.audio_gain = audio_gain
+
+        # Artifact filter
+        if no_filter:
+            self.artifact_patterns = []
+        else:
+            self.artifact_patterns = load_artifact_filter(filter_file)
+        self.filtered_count = 0
 
         # SQLite storage
         self.db = TranscriptDB(db_path) if db_path else None
@@ -352,6 +487,10 @@ class AudioMonitor:
 
         # Audio buffer for speech segments
         self.audio_buffer = deque(maxlen=int(max_speech_duration * sample_rate / self.chunk_samples) + 10)
+        # Pre-roll buffer: keeps ~5 seconds of audio before speech detection
+        pre_roll_seconds = 5.0
+        pre_roll_chunks = int(pre_roll_seconds * sample_rate / 512)  # 512 = VAD chunk size
+        self.pre_roll_buffer = deque(maxlen=pre_roll_chunks)
         self.is_speaking = False
         self.speech_start_time = None
         self.last_speech_time = None
@@ -444,11 +583,24 @@ class AudioMonitor:
                 current_time = time.time()
                 is_speech = speech_prob > self.speech_threshold
 
+                # Debug: show real-time VAD meter
+                if self.debug:
+                    bar_width = 40
+                    filled = int(speech_prob * bar_width)
+                    bar = "█" * filled + "░" * (bar_width - filled)
+                    threshold_pos = int(self.speech_threshold * bar_width)
+                    marker = "│" if not is_speech else "┃"
+                    print(f"\r[{bar[:threshold_pos]}{marker}{bar[threshold_pos:]}] {speech_prob:.2f}", end="", flush=True)
+
                 if is_speech:
                     if not self.is_speaking:
-                        # Speech started
+                        # Speech started - prepend pre-roll buffer
                         self.is_speaking = True
                         self.speech_start_time = current_time
+                        # Add pre-roll audio to capture speech onset
+                        for chunk in self.pre_roll_buffer:
+                            self.audio_buffer.append(chunk)
+                        self.pre_roll_buffer.clear()
                         print(f"\n[{datetime.now().strftime('%H:%M:%S')}] Speech detected...", end="", flush=True)
 
                     self.last_speech_time = current_time
@@ -458,7 +610,11 @@ class AudioMonitor:
                     if current_time - self.speech_start_time > self.max_speech_duration:
                         self._transcribe_buffer()
 
-                elif self.is_speaking:
+                else:
+                    # Not speech - add to pre-roll buffer
+                    self.pre_roll_buffer.append(vad_chunk)
+
+                if not is_speech and self.is_speaking:
                     # Still accumulate during silence gaps
                     self.audio_buffer.append(vad_chunk)
 
@@ -504,6 +660,13 @@ class AudioMonitor:
         text = " ".join(segment.text.strip() for segment in segments)
 
         if text.strip():
+            # Check if this is a known artifact/hallucination
+            if self.artifact_patterns and is_artifact(text, self.artifact_patterns):
+                self.filtered_count += 1
+                print(f" (filtered: {text[:30]}{'...' if len(text) > 30 else ''})", flush=True)
+                self._reset_buffer()
+                return
+
             timestamp = datetime.now().strftime('%H:%M:%S')
             print(f" transcribing...", end="", flush=True)
             print(f"\n[{timestamp}] ({duration:.1f}s) {text}", flush=True)
@@ -551,6 +714,7 @@ class AudioMonitor:
         print(f"  VAD thresh:  {self.speech_threshold}")
         print(f"  Silence:     {self.silence_duration}s")
         print(f"  Audio gain:  {self.audio_gain}x")
+        print(f"  Filter:      {len(self.artifact_patterns)} patterns" if self.artifact_patterns else "  Filter:      disabled")
         print(f"=" * 50)
         print("\nListening... (Ctrl+C to stop)\n")
 
@@ -590,7 +754,10 @@ class AudioMonitor:
                             # Check if we're still receiving audio by checking device availability
                             # The queue can be empty because the processing thread consumed it
                             try:
-                                info = sd.query_devices(self.device)
+                                if self.device is None:
+                                    info = sd.query_devices(kind='input')
+                                else:
+                                    info = sd.query_devices(self.device)
                                 if info['max_input_channels'] == 0:
                                     print(f"\n[{datetime.now().strftime('%H:%M:%S')}] Device disconnected", flush=True)
                                     break
@@ -621,6 +788,7 @@ class AudioMonitor:
             print(f"{'=' * 50}")
             print(f"  Duration:       {session_duration/60:.1f} min")
             print(f"  Transcriptions: {self.transcription_count}")
+            print(f"  Filtered:       {self.filtered_count}")
             print(f"  Total speech:   {self.total_speech_duration:.1f}s")
             print(f"{'=' * 50}")
 
@@ -757,6 +925,22 @@ Examples:
         default=1.0,
         help="Audio gain multiplier before transcription (default: 1.0, try 20-30 for quiet mics)"
     )
+    parser.add_argument(
+        "--filter-file",
+        type=str,
+        default=None,
+        help="Path to custom artifact filter file (one regex pattern per line)"
+    )
+    parser.add_argument(
+        "--no-filter",
+        action="store_true",
+        help="Disable artifact filtering entirely"
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Show real-time VAD probability meter"
+    )
 
     args = parser.parse_args()
 
@@ -785,6 +969,9 @@ Examples:
         min_free_gb=args.min_free_gb,
         max_log_age_days=args.max_log_age,
         audio_gain=args.gain,
+        filter_file=args.filter_file,
+        no_filter=args.no_filter,
+        debug=args.debug,
     )
 
     monitor.start()
